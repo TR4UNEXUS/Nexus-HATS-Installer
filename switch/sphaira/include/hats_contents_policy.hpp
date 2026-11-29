@@ -6,11 +6,30 @@
 #include <algorithm>
 #include <memory>
 #include <cstring>
+#include <string_view>
 
 namespace sphaira::ui::menu::hats {
 
 inline constexpr const char* HATS_EXCLUSIONS_URL = "https://raw.githubusercontent.com/TR4UNEXUS/Nexus-USB-HATS/main/hats-exclusions.json";
 inline constexpr size_t HATS_EXCLUSIONS_MAX_JSON = 256 * 1024;
+
+inline bool ShouldStagePackMember(const char* name) {
+    std::string_view path{name};
+    if (path.empty() || path.front() == '/' || path.find_first_of("\\:*?\"<>|") != path.npos) return false;
+    if (path.back() == '/') path.remove_suffix(1);
+    for (auto tail = path; !tail.empty();) {
+        const auto end = tail.find('/');
+        const auto part = tail.substr(0, end);
+        if (part.empty() || part.back() == '.' || part.back() == ' ') return false;
+        const auto tilde = part.find('~');
+        if (tilde > 0 && tilde <= 6 && tilde + 1 < part.size() &&
+            part[tilde + 1] >= '0' && part[tilde + 1] <= '9') return false;
+        for (unsigned char c : part) if (c < 32 || c == 127) return false;
+        if (end == tail.npos) break;
+        tail.remove_prefix(end + 1);
+    }
+    return !mm_is_console_data(name) && !mm_path_is_within(name, "config/nexus-hats-installer");
+}
 
 // New Nexus installations have a bundled protection list. A missing optional
 // repository file is allowed; connection errors and invalid remote data are not.
@@ -79,6 +98,7 @@ inline void AddManifestSysmodules(mm_contents_policy& policy, yyjson_val* root) 
 
 inline std::string SerializeContentsPolicy(const mm_contents_policy& policy) {
     std::string result = MM_CONTENTS_PROTECTION_MARKER "\n";
+    if (policy.nexus_pack) result += "N 1\n";
     for (unsigned i = 0; i < policy.count; ++i) {
         result += "S ";
         result += policy.ids[i];

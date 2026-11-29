@@ -212,7 +212,7 @@ static int file_exists(const char *path) {
     return (f_stat(path, &fno) == FR_OK);
 }
 
-// Recovery is unchanged on failure; completed themed installs refresh only icons.
+// A completed install finalizes its boot menu before staging is removed.
 static bool install_files_copied = false;
 static void restore_boot_settings(bool installed) {
     unsigned icons = 0;
@@ -429,9 +429,10 @@ static int copy_staging_contents(void) {
     }
     f_closedir(&dir);
 
+    if (res != FR_OK) return res;
     if (total == 0) {
         gfx_printf("  No files to copy\n");
-        return FR_OK;
+        return FR_NO_FILE;
     }
 
     // Save starting position for progress display
@@ -449,8 +450,8 @@ static int copy_staging_contents(void) {
         res = f_readdir(&dir, &fno);
         if (res != FR_OK || fno.fname[0] == 0) break;
 
-        char src_path[256];
-        char dst_path[256];
+        char src_path[sizeof(STAGING_PATH) + sizeof(fno.fname)];
+        char dst_path[sizeof("sd:/") + sizeof(fno.fname)];
         s_printf(src_path, "%s/%s", STAGING_PATH, fno.fname);
         s_printf(dst_path, "sd:/%s", fno.fname);
 
@@ -487,11 +488,12 @@ static int copy_staging_contents(void) {
     set_color(COLOR_WHITE);
     // log_write("Total: %d/%d items copied\n", copied, total);
 
+    if (res != FR_OK) return res;
     return (copied == total) ? FR_OK : FR_DISK_ERR;
 }
 
 static void delete_existing_install_folders(void) {
-    if (install_mode == MODE_OVERWRITE) {
+    if (using_nexus_pack() || install_mode == MODE_OVERWRITE) {
         gfx_printf("  Overwrite mode: keeping existing folders\n");
         return;
     }
@@ -588,6 +590,11 @@ static void do_install(void) {
     }
 
     install_files_copied = true;
+    restore_boot_settings(true);
+    if (total_errors) {
+        gfx_printf("Boot menu could not be finalized. Keep the staged files and retry.\n");
+        return;
+    }
 
     // Step 4: Cleanup staging folder
     set_color(COLOR_YELLOW);
@@ -694,7 +701,7 @@ void ipl_main(void) {
     do_install();
 
     // Restore hekate_ipl.ini from backup after installation completes
-    restore_boot_settings(install_files_copied);
+    if (!install_files_copied) restore_boot_settings(false);
 
     // Logging disabled
     // log_close();

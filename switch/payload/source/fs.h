@@ -12,6 +12,7 @@ const char *fs_error_str(int err);
 int file_copy(const char *src, const char *dst);
 int folder_copy(const char *src, const char *dst);
 int folder_delete(const char *path);
+int using_nexus_pack(void);
 int load_contents_policy(const char *path);
 
 // File logging

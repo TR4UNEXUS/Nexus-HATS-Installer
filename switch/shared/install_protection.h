@@ -5,7 +5,7 @@
 #include "managed_switch_apps.h"
 
 /* Shared by the NRO backup and bare-metal installer. No platform dependencies. */
-#define MM_CONTENTS_PROTECTION_MARKER "Nexus install protection v2"
+#define MM_CONTENTS_PROTECTION_MARKER "Nexus install protection v3"
 #define MM_CONTENTS_POLICY_PATH "/config/nexus-hats-installer/managed-sysmodules.txt"
 #define MM_MAX_EXTRA_SYSMODULES 64
 #define MM_MAX_PRESERVE_PATHS 1024
@@ -14,6 +14,7 @@
 #define MM_MAX_POLICY_TEXT (MM_MAX_PRESERVE_BYTES + MM_MAX_PRESERVE_PATHS * 2 + MM_MAX_EXTRA_SYSMODULES * 19 + 128)
 
 typedef struct {
+    int nexus_pack;
     unsigned count;
     char ids[MM_MAX_EXTRA_SYSMODULES][17];
     unsigned preserve_count;
@@ -200,16 +201,50 @@ static inline int mm_is_nexus_library_path(const char* path) {
         mm_path_has_prefix(path, "atmosphere/usb_content-recovery-");
 }
 
+/* These belong to a console or a user. Neither an online pack nor a cached
+ * pack may supply them, even when the destination is a new card. */
+static const char* const mm_private_sd_paths[] = {
+    "prod.keys", "title.keys", "switch/prod.keys", "switch/title.keys",
+    "nintendo", "emummc", "backup", "backups", "sdbackup", "switch/ports", "switch/games", "atmosphere/automatic_backups", "atmosphere/dumps",
+    "atmosphere/fatal_reports", "atmosphere/erpt_reports",
+    "atmosphere/crash_reports", "atmosphere/logs",
+    "config/nexusmanager", "config/nexus-manager",
+    "config/ftpsrv", "config/sys-ftpd", "config/sys-ftpd-light", "config/sys-ftpd-10k",
+    "switch/ftpd/config.ini", "switch/ftpsrv/config.ini",
+    "switch/nexusmanager/startup-debug", "switch/nexusmanager/problem-reports",
+    "switch/nexusmanager/recovery-reports", "switch/nexusmanager/updates",
+    "switch/nexusmanager/nexus.log"
+};
+
+static inline int mm_is_console_data(const char* path) {
+    if (mm_is_nexus_library_path(path)) return 1;
+    size_t n = strlen(path);
+    if ((n >= 5 && mm_path_is_root(path + n - 5, ".keys")) ||
+        (n >= 4 && mm_path_is_root(path + n - 4, ".tik"))) return 1;
+    for (size_t i = 0; i < sizeof(mm_private_sd_paths) / sizeof(mm_private_sd_paths[0]); ++i)
+        if (mm_path_is_within(path, mm_private_sd_paths[i])) return 1;
+    return 0;
+}
+
 static inline int mm_is_protected_install_path(const mm_contents_policy* policy, const char* path, int is_directory) {
+    // Only the installer's own work directory can be discarded after copying.
+    // A protected basename inside staging is not the console's live file.
+    if (mm_path_is_within(path, "config/nexus-hats-installer/hats-staging")) return 0;
     // The running installer owns its versioned files. A HATS pack must never
     // downgrade them. The staging tree is temporary input, not installed data.
-    return mm_is_nexus_library_path(path) ||
-        mm_path_is_within(path, "config/nexusmanager") ||
-        mm_path_is_within(path, "config/nexus-manager") ||
+    return mm_is_console_data(path) ||
         mm_path_is_within(path, "switch/nexus-hats-installer") ||
         (mm_path_is_within(path, "config/nexus-hats-installer") && !mm_path_is_within(path, "config/nexus-hats-installer/hats-staging")) ||
         mm_is_excluded_path(policy, path) || mm_is_protected_contents(policy, path) ||
         (mm_path_is_within(path, "switch") && !mm_is_managed_switch_path(path, is_directory));
+}
+
+static inline int mm_protect_existing_on_copy(const mm_contents_policy* policy, const char* path, int is_directory) {
+    if (mm_path_is_within(path, "config/nexus-hats-installer/hats-staging")) return 1;
+    if (policy && policy->nexus_pack && mm_path_is_within(path, "switch") &&
+        !mm_path_is_within(path, "switch/nexus-hats-installer"))
+        return mm_is_console_data(path) || mm_is_excluded_path(policy, path);
+    return mm_is_protected_install_path(policy, path, is_directory);
 }
 
 static inline int mm_keep_install_parent(const mm_contents_policy* policy, const char* path) {
@@ -226,6 +261,8 @@ static inline int mm_keep_install_parent(const mm_contents_policy* policy, const
     if (!length || length > MM_MAX_PRESERVE_PATH_LENGTH) return 0;
     for (size_t i = 0; i < length; ++i) ancestor[i] = relative[i] == '\\' ? '/' : mm_path_lower(relative[i]);
     ancestor[length] = 0;
+    for (size_t i = 0; i < sizeof(mm_private_sd_paths) / sizeof(mm_private_sd_paths[0]); ++i)
+        if (mm_path_is_within(mm_private_sd_paths[i], ancestor)) return 1;
     if (policy) for (unsigned pos = 0; pos < policy->preserve_size;) {
         const char* excluded = policy->preserve_paths + pos;
         // Compare a normalized ancestor using the same component boundary rule.
@@ -251,7 +288,10 @@ static inline int mm_parse_contents_policy(mm_contents_policy* policy, const cha
         const char* end = (const char*)memchr(data, '\n', size);
         if (!end || end - data < 3 || data[1] != ' ') break;
         const size_t length = (size_t)(end - data) - 2;
-        if (data[0] == 'S') {
+        if (data[0] == 'N') {
+            if (length != 1 || data[2] != '1' || parsed->nexus_pack) break;
+            parsed->nexus_pack = 1;
+        } else if (data[0] == 'S') {
             char id[17];
             if (length != 16) break;
             memcpy(id, data + 2, 16);

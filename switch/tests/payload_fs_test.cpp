@@ -9,6 +9,9 @@ extern "C" {
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -118,7 +121,7 @@ int f_mkdir(const char* name) {
 int f_chmod(const char* name, u8, u8) { modified.push_back(path(name)); return FR_OK; }
 }
 
-int main() {
+int main(int argc, char **argv) {
     const std::string gta = "atmosphere/contents/0100b00b51230000";
     const std::string game = "atmosphere/contents/0100123412340000";
     const std::string module = "atmosphere/contents/010000000000bd00";
@@ -352,7 +355,12 @@ int main() {
         "atmosphere/usb_badges/0100000000010000-0.ubg", "atmosphere/usb_badges/disabled",
         "atmosphere/usb_content-repair.pending", "atmosphere/usb_content-repair-0123456789abcdef/journal.bin",
         "atmosphere/usb_content-repair-0123456789abcdef/before/title_map.bin",
-        "atmosphere/usb_content-recovery-0123456789abcdef/quarantined.bin"
+        "atmosphere/usb_content-recovery-0123456789abcdef/quarantined.bin",
+        "atmosphere/erpt_reports/report.bin", "atmosphere/logs/runtime.txt",
+        "atmosphere/automatic_backups/console.bin", "atmosphere/dumps/report.bin",
+        "switch/prod.keys", "switch/title.keys", "switch/nexusmanager/problem-reports/user.zip",
+        "config/ftpsrv/config.ini", "config/sys-ftpd-10k/config.ini",
+        "config/nexusmanager/network.ini", "backup/console/boot0"
     };
     for (int mode = 0; mode < 4; ++mode) {
         nodes.clear();
@@ -367,7 +375,8 @@ int main() {
         if (mode >= 1) assert(folder_delete("sd:/atmosphere") == FR_OK);
         if (mode >= 2) assert(folder_delete("sd:/bootloader") == FR_OK);
         if (mode >= 3) assert(folder_delete("sd:/switch") == FR_OK);
-        assert(folder_copy((staging + "atmosphere").c_str(), "sd:/") == FR_OK);
+        for (const auto* dir : {"atmosphere", "switch", "config", "backup"})
+            assert(folder_copy((staging + dir).c_str(), "sd:/") == FR_OK);
         for (const auto& p : library) assert(nodes.at(p).data == "live USB data");
         assert(!nodes.contains(absent));
         for (const auto& p : modified) for (const auto& protected_file : library) assert(p != protected_file);
@@ -380,7 +389,8 @@ int main() {
     assert(load_contents_policy("config/nexus-hats-installer/policy.txt") == FR_OK);
     put(staging + "atmosphere/package3", "new core");
     for (const auto& p : library) put(staging + p, "foreign library");
-    assert(folder_copy((staging + "atmosphere").c_str(), "sd:/") == FR_OK);
+    for (const auto* dir : {"atmosphere", "switch", "config", "backup"})
+        assert(folder_copy((staging + dir).c_str(), "sd:/") == FR_OK);
     for (const auto& p : library) {
         assert(!nodes.contains(p));
         assert(file_copy((staging + p).c_str(), p.c_str()) == FR_OK);
@@ -443,6 +453,54 @@ int main() {
     assert(nodes.contains(backup));nodes.erase(backup);
     put("config/nexus-hats-installer/legacy-hekate_ipl.ini.bak",old_ini);
     assert(restore_hekate_config(false,&count)==FR_OK && nodes.at(ini).data==old_ini);
+    const auto policy_file = "config/nexus-hats-installer/policy.txt";
+    for (int i = 0; i < argc; ++i) {
+        nodes.clear(); modified.clear(); traversed.clear();
+        put(policy_file, MM_CONTENTS_PROTECTION_MARKER "\nN 1\nEND\n");
+        assert(load_contents_policy(policy_file) == FR_OK && using_nexus_pack());
+        std::map<std::string,std::string> pack;
+        if (i == 0) {
+            pack["atmosphere/package3"] = "new core";
+            pack["switch/FutureUtility/app.nro"] = "new app";
+            pack["switch/FutureUtility/assets/image.bin"] = "new asset";
+            pack[ini] = "[CFW (emuMMC)]\npkg3=atmosphere/package3\nkip1=atmosphere/kips/nexus-loader.kip\nemummcforce=1\n";
+        } else {
+            const std::filesystem::path root(argv[i]);
+            for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
+                if (!file.is_regular_file()) continue;
+                std::ifstream in(file.path(), std::ios::binary);
+                assert(in);
+                pack[std::filesystem::relative(file.path(),root).generic_string()] =
+                    std::string(std::istreambuf_iterator<char>(in), {});
+            }
+        }
+        for (const auto& [name,bytes] : pack) {
+            put(path(name.c_str()),"stale object"); put(path((staging+name).c_str()),bytes);
+        }
+        put(backup,"[config]\nautoboot=1\n[Personal RAW1]\nfss0=atmosphere/package3\nkip1=bootloader/nexus-eject/ams-mitm.kip\nemummcforce=1\nemupath=emuMMC/RAW1\n[Tools]\npayload=bootloader/tools.bin\n");
+        for (const auto& name : library) { put(name,"live link"); put(staging+name,"foreign link"); }
+        std::vector<std::string> roots;
+        for (const auto& [name,bytes] : pack) {
+            auto slash=name.find('/');
+            auto top=name.substr(0,slash);
+            if (std::find(roots.begin(),roots.end(),top)!=roots.end()) continue;
+            roots.push_back(top);
+            if (slash==name.npos) assert(file_copy((staging+top).c_str(),top.c_str())==FR_OK);
+            else assert(folder_copy((staging+top).c_str(),"sd:/")==FR_OK);
+        }
+        for (const auto& [name,bytes] : pack) {
+            if (nodes.at(path(name.c_str())).data != bytes) { std::cerr<<"Missed "<<name<<"\n"; return 1; }
+        }
+        for (const auto& name : library) assert(nodes.at(name).data=="live link");
+        for (const auto& name : traversed) assert(!mm_is_nexus_library_path(name.c_str()));
+        assert(restore_hekate_config(true,&count)==FR_OK);
+        const auto& menu=nodes.at(ini).data;
+        assert(menu.find("[Personal RAW1]")!=menu.npos && menu.find("[Tools]")!=menu.npos);
+        assert(menu.find("autoboot=1")!=menu.npos && menu.find("emupath=emuMMC/RAW1")!=menu.npos);
+        assert(menu.find("kip1=atmosphere/kips/nexus-loader.kip")!=menu.npos);
+        assert(menu.find("kip1=bootloader/nexus-eject/ams-mitm.kip")==menu.npos);
+        std::cout<<"Verified full pack with "<<pack.size()<<" files and upgraded boot entries.\n";
+    }
     std::cout << "Themed Launch icons, all install modes, user settings, standard packs and recovery checks passed.\n";
     std::cout << "Payload copy/delete protection and GitHub exclusion tests passed (all four USB-library install modes).\n";
 }

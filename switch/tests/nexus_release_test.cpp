@@ -11,6 +11,7 @@ int main(int argc, char** argv) {
       {"name":"Nexus-1.12.2-N1-HOC.zip","browser_download_url":"https://example.org/hoc.zip"},
       {"name":"Nexus-1.12.2-N1-No-HOC.zip","browser_download_url":"https://example.org/no-hoc.zip"},
       {"name":"Nexus-USB-HATS.Full.zip","browser_download_url":"https://example.org/full.zip"},
+      {"name":"Nexus-NX1-Nexus-Themed-HOC-Full.zip","browser_download_url":"https://example.org/themed-full.zip","size":181868086},
       {"name":"Future-Resource-Pack.ZIP","browser_download_url":"https://example.org/new.zip","size":456},
       {"name":"Nexus-USB-Formatter-Windows.zip","browser_download_url":"https://example.org/formatter.zip"},
       {"name":"Nexus-HATS-Installer-1.0.1.zip","browser_download_url":"https://example.org/app.zip"},
@@ -23,7 +24,9 @@ int main(int argc, char** argv) {
     assert(doc);
     auto* root = yyjson_doc_get_root(doc);
     const auto packs = ParsePackReleases(root);
-    assert(packs.size() == 4);
+    assert(packs.size() == 5);
+    assert(PackDisplayName(packs[3]) == "NX1 - Nexus-themed HOC (Full)");
+    assert(packs[3].size == 181868086);
     assert(packs.back().asset_name == "Future-Resource-Pack.ZIP");
     assert(packs.back().size == 456);
     const auto nro = ParseAppReleases(root, false), nsp = ParseAppReleases(root, true);
@@ -33,6 +36,15 @@ int main(int argc, char** argv) {
     assert(UseBundledExclusions(404));
     for (long status : {0, 200, 401, 403, 429, 500, 503}) assert(!UseBundledExclusions(status));
     mm_contents_policy empty{};
+    for (const char* name : {"switch/PROD.keys", "atmosphere/erpt_reports/", "config/nexusmanager/config.ini",
+            "switch/nexusmanager/problem-reports/test.log", "config/ftpsrv/config.ini",
+            "config/sys-ftpd-10k/config.ini", "atmosphere/automatic_backups/test.bin", "backup/sys/BOOT0",
+            "config/nexus-hats-installer/managed-sysmodules.txt", "../switch/prod.keys",
+            "config/../switch/prod.keys", "switch//prod.keys", "config\\nexusmanager\\network.ini"}) {
+        assert(!ShouldStagePackMember(name));
+    }
+    for (const char* name : {"switch/nexusmanager/NexusManager.nro", "atmosphere/package3",
+            "atmosphere/contents/", "config/ftpsrv-ui/icon.png"}) assert(ShouldStagePackMember(name));
     for (const auto* path : {"sd:/ATMOSPHERE/USB_CONTENT", "atmosphere/usb_content/index.bin",
          "atmosphere/usb_badges/0100000000010000-0.ubg", "atmosphere/usb_content-repair.pending",
          "sdmc:/ATMOSPHERE/USB_CONTENT-REPAIR-0123456789ABCDEF/journal.bin",

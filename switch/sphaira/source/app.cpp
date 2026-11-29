@@ -2186,7 +2186,8 @@ void App::DisplayAdvancedOptions(bool left_side) {
         std::snprintf(notify_msg, sizeof(notify_msg), "Install mode set to: %s", mode);
         App::Notify(notify_msg);
     }, install_mode_index, i18n::get("install_option_info",
-            "Select install mode for HATS installer:\n"
+            "Nexus HATS merges the selected pack into the SD root and preserves USB game mappings.\n\n"
+            "For older packs without a Nexus identity:\n"
             "[overwrite] - Update pack files without deleting old files\n"
             "[replace_ams] - Delete and replace /atmosphere only\n"
             "[replace_ams_bl] - Delete and replace /atmosphere and /bootloader\n"

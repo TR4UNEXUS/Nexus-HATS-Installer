@@ -84,6 +84,8 @@ inline std::string PackDisplayName(const ReleaseEntry& entry) {
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (lower.ends_with(".zip")) { name.resize(name.size() - 4); lower.resize(lower.size() - 4); }
     if (lower.starts_with("nexus-")) { name.erase(0, 6); lower.erase(0, 6); }
+    const bool full = lower.ends_with("-full");
+    if (full) { name.resize(name.size() - 5); lower.resize(lower.size() - 5); }
     const std::pair<std::string_view, std::string_view> variants[] = {
         {"-standard-no-hoc", "Standard No-HOC"},
         {"-standard-hoc", "Standard HOC"},
@@ -102,7 +104,9 @@ inline std::string PackDisplayName(const ReleaseEntry& entry) {
     std::replace(name.begin(), name.end(), '_', ' ');
     if (name.empty()) name = entry.tag_name;
     if (name.empty()) name = "HATS pack";
-    return variant.empty() ? name : name + " - " + variant;
+    if (!variant.empty()) name += " - " + variant;
+    if (full) name += " (Full)";
+    return name;
 }
 
 // Tags are identifiers, not versions. Use exactly the assets GitHub returns.

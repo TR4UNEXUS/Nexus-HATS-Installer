@@ -45,6 +45,8 @@ int load_contents_policy(const char *path) {
     return res;
 }
 
+int using_nexus_pack(void) { return contents_policy && contents_policy->nexus_pack; }
+
 // Initialize log file
 void log_init(const char *path) {
     int res = f_open(&log_file, path, FA_WRITE | FA_CREATE_ALWAYS);
@@ -135,11 +137,11 @@ int file_copy(const char *src, const char *dst) {
     if (mm_path_is_root(dst, "config/nexus-hats-installer/managed-sysmodules.txt")) return FR_OK;
 
     // Never overwrite game/mod files or unrecognised Switch files.
-    if (mm_is_nexus_library_path(dst) || mm_is_excluded_path(contents_policy, dst)) {
+    if (mm_is_console_data(dst) || mm_is_excluded_path(contents_policy, dst)) {
         log_write("EXCLUDE: %s\n", dst);
         return FR_OK;
     }
-    if (mm_is_protected_install_path(contents_policy, dst, false)) {
+    if (mm_protect_existing_on_copy(contents_policy, dst, false)) {
         res = f_stat(dst, &fno);
         if (res == FR_OK) {
             log_write("PRESERVE: %s\n", dst);
@@ -208,7 +210,8 @@ int file_copy(const char *src, const char *dst) {
 
     free(buf);
     f_close(&fin);
-    f_close(&fout);
+    int close_result = f_close(&fout);
+    if (res == FR_OK) res = close_result;
 
     if (res == FR_OK) {
         f_chmod(dst, fno.fattrib, 0x3A);
@@ -322,12 +325,12 @@ int folder_copy(const char *src, const char *dst) {
     if (!dst_path) {
         return FR_NOT_ENOUGH_CORE;
     }
-    if (mm_is_nexus_library_path(dst_path) || mm_is_excluded_path(contents_policy, dst_path)) {
+    if (mm_is_console_data(dst_path) || mm_is_excluded_path(contents_policy, dst_path)) {
         log_write("EXCLUDE: %s\n", dst_path);
         free(dst_path);
         return FR_OK;
     }
-    if (mm_is_protected_install_path(contents_policy, dst_path, true)) {
+    if (mm_protect_existing_on_copy(contents_policy, dst_path, true)) {
         FILINFO existing;
         const int exists = f_stat(dst_path, &existing);
         if (exists == FR_OK) {
