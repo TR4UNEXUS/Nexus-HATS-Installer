@@ -6,11 +6,13 @@ namespace sphaira::ns {
 namespace {
 
 Service g_nsAppSrv;
+bool g_nsInitialized{};
 
 NX_GENERATE_SERVICE_GUARD(nsEx);
 
 Result _nsExInitialize() {
     R_TRY(nsInitialize());
+    g_nsInitialized = true;
 
     if (hosversionAtLeast(3,0,0)) {
         R_TRY(nsGetApplicationManagerInterface(&g_nsAppSrv));
@@ -22,8 +24,11 @@ Result _nsExInitialize() {
 }
 
 void _nsExCleanup() {
-    serviceClose(&g_nsAppSrv);
+    if (!g_nsInitialized) return;
+    if (hosversionAtLeast(3,0,0)) serviceClose(&g_nsAppSrv);
     nsExit();
+    g_nsAppSrv = {};
+    g_nsInitialized = false;
 }
 
 } // namespace

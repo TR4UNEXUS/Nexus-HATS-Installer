@@ -1,5 +1,7 @@
 // Restore the user's boot configuration after the temporary installer autoboot.
 #include "boot_config.h"
+#include "fs.h"
+#include "pack_profiles.h"
 #include "../../shared/hekate_icons.h"
 #include <libs/fatfs/ff.h>
 #include <mem/heap.h>
@@ -34,9 +36,16 @@ int restore_hekate_config(bool installed, unsigned *icons_changed) {
     if (rc==FR_NO_FILE || rc==FR_NO_PATH) rc=read_ini(LEGACY_BACKUP,&original,&size);
     if (rc!=FR_OK) return rc;
     char *output=original; size_t output_size=size;
-    // Only a completely copied themed pack may change the saved icon settings.
-    // Standard packs, failures and cancelled installs restore the original bytes.
-    if (installed && read_ini(BOOT_INI,&pack,&pack_size)==FR_OK && nexus_themed_pack(pack,pack_size) &&
+    if (installed && using_nexus_pack()) {
+        rc=read_ini(BOOT_INI,&pack,&pack_size);
+        if (rc!=FR_OK) { free(original); return rc; }
+        merged=malloc(NEXUS_INI_LIMIT);
+        if (!merged) { free(original); free(pack); return FR_NOT_ENOUGH_CORE; }
+        if (!merge_pack_profiles(original,size,pack,pack_size,merged,&output_size)) {
+            free(merged); free(original); free(pack); return FR_INVALID_PARAMETER;
+        }
+        output=merged;
+    } else if (installed && read_ini(BOOT_INI,&pack,&pack_size)==FR_OK && nexus_themed_pack(pack,pack_size) &&
         image_exists("sd:/" NEXUS_EMU_ICON) && image_exists("sd:/" NEXUS_SYS_ICON)) {
         size_t capacity=size*3+128;
         merged=malloc(capacity);

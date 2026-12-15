@@ -25,6 +25,7 @@ int f_readdir(DIR*, FILINFO*);
 int f_closedir(DIR*);
 int f_unlink(const char*);
 int f_mkdir(const char*);
+int f_rename(const char*, const char*);
 int f_chmod(const char*, u8, u8);
 #ifdef __cplusplus
 }

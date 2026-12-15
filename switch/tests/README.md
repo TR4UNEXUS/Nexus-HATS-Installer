@@ -28,6 +28,11 @@ including title/content/location maps, HOME badges, pending repair journals,
 repair backups and recovery snapshots. A fresh card must reject foreign mapping
 data, including direct file-copy calls. Staging cleanup must still work.
 
+The host stub uses OpenSSL for the same SHA-256 checks as the payload.
+Pass extracted NX5 pack directories to the test executable to verify upgrades.
+Set NX5_OLD_PACK to an extracted original NX5 CardsNX directory with SaltyNX
+to exercise stale file backups, exclusions, modified files and repeat upgrades.
+
 Hardware test: launch the NRO and NSP, check the Nexus artwork and button prompts,
 open Fetch HATS Pack and confirm the current HOC, No-HOC and Full assets, then test
 download, cancellation and an install on a test card. Check that USB games remain
@@ -89,7 +94,7 @@ Run the actual payload filesystem routines against an in-memory SD card:
 ```sh
 cc -std=c11 -I tests/payload_stubs -c payload/source/fs.c -o /tmp/payload_fs.o
 cc -std=c11 -I tests/payload_stubs -c payload/source/boot_config.c -o /tmp/boot_config.o
-c++ -std=c++20 -I tests/payload_stubs tests/payload_fs_test.cpp /tmp/payload_fs.o /tmp/boot_config.o -o /tmp/payload_fs_test
+c++ -std=c++20 -I tests/payload_stubs tests/payload_fs_test.cpp /tmp/payload_fs.o /tmp/boot_config.o -lcrypto -o /tmp/payload_fs_test
 /tmp/payload_fs_test
 ```
 

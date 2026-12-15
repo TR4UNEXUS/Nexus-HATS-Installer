@@ -123,7 +123,8 @@ auto FetchGithubExclusions(ProgressBox* pbox, mm_contents_policy& policy, std::s
     long status = 0;
     curl_easy_getinfo(request, CURLINFO_RESPONSE_CODE, &status);
     R_TRY(pbox->ShouldExitResult());
-    if (UseBundledExclusions(status)) {
+    // Keep bundled game and port protection even when the online list is shorter.
+    {
         FILE* file = std::fopen("romfs:/nexus-exclusions.json", "rb");
         R_UNLESS(file, Result_ExclusionsInvalid);
         ON_SCOPE_EXIT(std::fclose(file));
@@ -136,9 +137,7 @@ auto FetchGithubExclusions(ProgressBox* pbox, mm_contents_policy& policy, std::s
         R_UNLESS(std::fread(bundled.data(), 1, bundled.size(), file) == bundled.size(),
             Result_ExclusionsInvalid);
         R_UNLESS(ParseGithubExclusions(policy, bundled.data(), bundled.size()), Result_ExclusionsInvalid);
-        error.clear();
-        hats_log_write("hats: optional Nexus policy absent; using %u bundled protections\n", policy.preserve_count);
-        return 0;
+        if (UseBundledExclusions(status)) { error.clear(); return 0; }
     }
     if (result != CURLE_OK || status != 200) {
         hats_log_write("hats: exclusions: curl %d (%s), HTTP %ld: %s\n",
@@ -151,7 +150,14 @@ auto FetchGithubExclusions(ProgressBox* pbox, mm_contents_policy& policy, std::s
         error += detail;
         return Result_ExclusionsUnavailable;
     }
-    R_UNLESS(ParseGithubExclusions(policy, transfer.data.data(), transfer.data.size()), Result_ExclusionsInvalid);
+    auto remote = std::make_unique<mm_contents_policy>();
+    R_UNLESS(ParseGithubExclusions(*remote, transfer.data.data(), transfer.data.size()), Result_ExclusionsInvalid);
+    for (unsigned pos = 0; pos < remote->preserve_size;) {
+        const char *path = remote->preserve_paths + pos;
+        const auto length = std::strlen(path);
+        R_UNLESS(mm_policy_preserve(&policy, path, length), Result_ExclusionsInvalid);
+        pos += length + 1;
+    }
     error.clear();
     hats_log_write("hats: fetched %u GitHub exclusions\n", policy.preserve_count);
     return 0;
@@ -178,8 +184,80 @@ auto PrepareProtectedInstaller(ProgressBox* pbox, fs::FsNativeSd& fs, const fs::
     R_UNLESS(core_size > 0, 0x669);
     core.Close();
     auto policy = std::make_unique<mm_contents_policy>();
+    bool nx5=false, hoc=false, xeno=false, cards=false;
+    const auto identity = fs::FsPath(staging.c_str()) + "/atmosphere/nexus-pack.json";
+    if (fs.FileExists(identity)) {
+        auto* doc = yyjson_read_file(identity.s, 0, nullptr, nullptr);
+        if (doc) {
+            const char* product = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "product"));
+            policy->nexus_pack = product && std::strcmp(product, "Nexus HATS") == 0;
+            const auto root = yyjson_doc_get_root(doc);
+            const char *version = yyjson_get_str(yyjson_obj_get(root, "version"));
+            if (version && !std::strcmp(version, "NX5")) {
+                auto components = yyjson_obj_get(root, "components");
+                nx5 = true;
+                hoc = yyjson_obj_get(components, "horizon_oc") != nullptr;
+                xeno = yyjson_obj_get(components, "xenosphere") != nullptr;
+                cards = yyjson_obj_get(components, "cardsnx") != nullptr;
+            }
+            yyjson_doc_free(doc);
+        }
+        if (!policy->nexus_pack) {
+            error = "The pack identity is unreadable. Download the pack again.";
+            return Result_ExclusionsInvalid;
+        }
+    }
     LoadContentsPolicy(staging.c_str(), *policy);
     R_TRY(FetchGithubExclusions(pbox, *policy, error));
+    if (!policy->nexus_pack) {
+        error = "The Nexus pack identity is missing. Download the full pack again.";
+        return Result_ExclusionsInvalid;
+    }
+    if (nx5) {
+        std::vector<std::string> files = {"manifest.json", "atmosphere/stratosphere.romfs",
+            "atmosphere/config/system_settings.ini", "atmosphere/kips/nexus-loader.kip",
+            "switch/.overlays/NX-FanControl.ovl", "switch/.overlays/ovlmenu.ovl",
+            "atmosphere/contents/420000000007E51B/exefs.nsp"};
+        auto service = [&](const char *id) {
+            const std::string prefix = std::string("atmosphere/contents/") + id;
+            files.push_back(prefix + "/exefs.nsp");
+            files.push_back(prefix + "/flags/boot2.flag");
+        };
+        for (auto id : {"00FF0000B378D640", "420000004E585250", "420000000007E51A", "420000000000000B"}) service(id);
+        if (hoc) {
+            service("00FF0000636C6BFF");
+            files.push_back("atmosphere/kips/hoc.kip");
+            files.push_back("atmosphere/exosphere.bin");
+        }
+        if (xeno) for (auto name : {"package3", "nexus-loader.kip", "hoc.kip"})
+            files.push_back(std::string("bootloader/nexus-standard/") + name);
+        if (cards) for (auto id : {"0100000000001000", "4200000000484D59"})
+            files.push_back(std::string("atmosphere/contents/") + id + "/exefs.nsp");
+        for (const auto& file : files) {
+            fs::File input;
+            s64 length=0;
+            if (mm_protect_existing_on_copy(policy.get(),file.c_str(),false) ||
+                R_FAILED(fs.OpenFile((staging + "/" + file).c_str(), FsOpenMode_Read, &input)) ||
+                R_FAILED(input.GetSize(&length)) || (!length && !file.ends_with(".flag"))) {
+                error = "Missing or protected pack file: " + file + ". Check exclusions or download again.";
+                return Result_ExclusionsInvalid;
+            }
+        }
+    }
+    if (policy->nexus_pack) {
+        if (!fs.FileExists(fs::FsPath(staging.c_str()) + "/bootloader/hekate_ipl.ini")) {
+            error = "The Nexus pack is missing its boot menu. Download it again.";
+            return Result_ExclusionsInvalid;
+        }
+        for (const auto* required : {"atmosphere/package3", "atmosphere/nexus-pack.json",
+            "atmosphere/kips/nexus-loader.kip", "atmosphere/stratosphere.romfs",
+            "bootloader/hekate_ipl.ini", "bootloader/nexus-eject/ams-mitm.kip"}) {
+            if (mm_is_excluded_path(policy.get(), required) && fs.FileExists(fs::FsPath(staging.c_str()) + "/" + required)) {
+                error = std::string("A protected path blocks a required firmware file: ") + required;
+                return Result_ExclusionsInvalid;
+            }
+        }
+    }
     // Backup and the rebooted payload receive exactly the same fresh snapshot.
     if (App::GetBackupEnabled()) R_TRY(BackupExistingFolders(pbox, *policy));
     R_TRY(pbox->ShouldExitResult());
@@ -192,7 +270,7 @@ auto PrepareProtectedInstaller(ProgressBox* pbox, fs::FsNativeSd& fs, const fs::
 std::string InstallerPreparationError(Result rc, const std::string& error) {
     if (rc == 0x668) return "The installer payload changed after startup. Reopen the latest Nexus HATS Installer to repair it automatically.";
     if (rc == Result_ExclusionsUnavailable) return error + "\nInstallation has not started. Details: /hats-install.log";
-    if (rc == Result_ExclusionsInvalid) return "The GitHub exclusion list is invalid or exceeds supported limits. Installation has not started.";
+    if (rc == Result_ExclusionsInvalid) return error.empty() ? "The GitHub exclusion list is invalid or exceeds supported limits. Installation has not started." : error;
     return error.empty() ? "Failed to prepare the HATS installer" : error;
 }
 
@@ -227,7 +305,9 @@ auto HasCachedZip() -> bool {
 }
 
 auto CopyDirectoryRecursive(ProgressBox* pbox, fs::FsNativeSd& fs, const fs::FsPath& src, const fs::FsPath& dst, const mm_contents_policy& policy) -> Result {
-    if (mm_is_protected_install_path(&policy, src.s, true)) {
+    const fs::FsPath staging = App::GetApp()->m_installer_staging_path.Get().c_str();
+    if (mm_protect_existing_on_copy(&policy, src.s, true) ||
+        (policy.nexus_pack && !fs.DirExists(staging + src))) {
         hats_log_write("hats: skipping protected game/mod/port folder in backup: %s\n", src.s);
         return 0;
     }
@@ -256,21 +336,22 @@ auto CopyDirectoryRecursive(ProgressBox* pbox, fs::FsNativeSd& fs, const fs::FsP
         fs::FsPath src_path = std::string(src.s) + "/" + name;
         fs::FsPath dst_path = std::string(dst.s) + "/" + name;
 
-        if (mm_is_protected_install_path(&policy, src_path.s, entry.type == FsDirEntryType_Dir)) continue;
+        if (mm_protect_existing_on_copy(&policy, src_path.s, entry.type == FsDirEntryType_Dir)) continue;
+        if (policy.nexus_pack && entry.type == FsDirEntryType_File && !fs.FileExists(staging + src_path)) continue;
 
         if (entry.type == FsDirEntryType_Dir) {
             // Recursively copy subdirectory
             Result rc = CopyDirectoryRecursive(pbox, fs, src_path, dst_path, policy);
             if (R_FAILED(rc)) {
-                hats_log_write("hats: warning - failed to copy directory %s: 0x%X, continuing...\n", static_cast<const char*>(src_path), rc);
-                // Continue anyway - don't abort entire backup
+                hats_log_write("hats: warning - failed to copy directory %s: 0x%X\n", static_cast<const char*>(src_path), rc);
+                return rc;
             }
         } else if (entry.type == FsDirEntryType_File) {
             // Copy file
             Result rc = pbox->CopyFile(&fs, src_path, dst_path, true); // single threaded for SD to SD
             if (R_FAILED(rc)) {
-                hats_log_write("hats: warning - failed to copy file %s: 0x%X, continuing...\n", static_cast<const char*>(src_path), rc);
-                // Continue anyway - don't abort entire backup
+                hats_log_write("hats: warning - failed to copy file %s: 0x%X\n", static_cast<const char*>(src_path), rc);
+                return rc;
             }
         }
     }
@@ -288,7 +369,9 @@ auto BackupExistingFolders(ProgressBox* pbox, const mm_contents_policy& policy) 
     const fs::FsPath folders_to_backup[] = {
         "/atmosphere",
         "/bootloader",
-        "/switch"
+        "/switch",
+        "/config",
+        "/SaltySD"
     };
 
     // Create backup directory with timestamp
@@ -297,7 +380,7 @@ auto BackupExistingFolders(ProgressBox* pbox, const mm_contents_policy& policy) 
     strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", localtime(&now));
 
     // Create /sdbackup directory if it doesn't exist
-    fs.CreateDirectoryRecursively(BACKUP_PATH);
+    R_TRY(fs.CreateDirectoryRecursively(BACKUP_PATH));
 
     // Backup each folder
     for (size_t i = 0; i < sizeof(folders_to_backup) / sizeof(folders_to_backup[0]); i++) {
@@ -315,12 +398,10 @@ auto BackupExistingFolders(ProgressBox* pbox, const mm_contents_policy& policy) 
 
         hats_log_write("hats: backing up %s to %s\n", static_cast<const char*>(folder), static_cast<const char*>(backup_path));
 
-        // Clean up old backup if it exists
-        if (fs.DirExists(backup_path)) {
-            Result rc = fs.DeleteDirectoryRecursively(backup_path);
-            if (R_FAILED(rc)) {
-                hats_log_write("hats: warning - failed to delete old backup: 0x%X\n", rc);
-            }
+        // Never erase a previous backup, even when the clock is wrong.
+        for (unsigned attempt = 1; fs.DirExists(backup_path); ++attempt) {
+            R_UNLESS(attempt < 10000, Result_ExclusionsInvalid);
+            backup_path = fs::FsPath(backup_folder + "_" + std::to_string(attempt));
         }
 
         // Copy the folder recursively
@@ -330,7 +411,7 @@ auto BackupExistingFolders(ProgressBox* pbox, const mm_contents_policy& policy) 
 
             if (R_FAILED(rc)) {
                 hats_log_write("hats: backup failed for %s: 0x%X\n", static_cast<const char*>(folder), rc);
-                // Don't return - continue to next folder
+                return rc;
             } else {
                 hats_log_write("hats: successfully backed up %s\n", static_cast<const char*>(folder));
             }
@@ -340,7 +421,7 @@ auto BackupExistingFolders(ProgressBox* pbox, const mm_contents_policy& policy) 
     }
 
     hats_log_write("hats: backup completed\n");
-    return 0;
+    return fs.Commit();
 }
 
 auto DownloadAndExtract(ProgressBox* pbox, const ReleaseEntry& release) -> Result {
@@ -411,9 +492,8 @@ auto DownloadAndExtract(ProgressBox* pbox, const ReleaseEntry& release) -> Resul
 
         if (download_exists) {
             Result rc = thread::TransferUnzipAll(pbox, download_path.c_str(), &fs, staging_path,
-                [&](const fs::FsPath& name, fs::FsPath& path) -> bool {
-                    hats_log_write("hats: extracting file: %s -> %s\n", static_cast<const char*>(name), static_cast<const char*>(path));
-                    return true;  // Extract all files
+                [](const fs::FsPath& name, fs::FsPath&) -> bool {
+                    return ShouldStagePackMember(name.s);
                 });
 
             hats_log_write("hats: extraction completed with result: 0x%X\n", rc);
@@ -1104,8 +1184,8 @@ void CacheManagerMenu::ReinstallFromCache() {
                         hats_log_write("hats: extracting from cache: %s\n", zip_path.c_str());
 
                         Result rc = thread::TransferUnzipAll(pbox, zip_path.c_str(), &fs, staging_path,
-                            [&](const fs::FsPath& name, fs::FsPath& path) -> bool {
-                                return true;  // Extract all files
+                            [](const fs::FsPath& name, fs::FsPath&) -> bool {
+                                return ShouldStagePackMember(name.s);
                             });
 
                         if (R_FAILED(rc)) {

@@ -13,6 +13,31 @@ inline constexpr std::uint64_t MaxPackageSize = 64 * 1024 * 1024;
 inline constexpr const char* ReceiptPath = "/config/nexus-hats-installer/installed-nsp-release.txt";
 inline constexpr const char* CleanupPath = "/config/nexus-hats-installer/nsp-update-cleanup.bin";
 inline constexpr std::uint32_t InvalidPackage = 0x66C;
+inline constexpr std::uint32_t OutOfSessions = 0x615;
+
+// Only retry acquisition. Registering content and publishing HOME metadata are
+// separate, state-changing operations and must never be replayed in this loop.
+template<class Open, class Wait>
+std::uint32_t OpenService(Open open, Wait wait) {
+    for (unsigned attempt = 0; ; ++attempt) {
+        const auto rc = open();
+        if (rc != OutOfSessions || attempt == 5) return rc;
+        wait();
+    }
+}
+
+template<class Verify, class Download, class Discard>
+std::uint32_t PrepareDownload(bool cached, Verify verify, Download download, Discard discard) {
+    if (cached) {
+        const auto rc = verify();
+        if (rc != InvalidPackage) return rc;
+        if (const auto removed = discard()) return removed;
+    }
+    if (const auto rc = download()) return rc;
+    const auto rc = verify();
+    if (rc == InvalidPackage) discard();
+    return rc;
+}
 
 inline bool IsHex(std::string_view text) {
     return std::all_of(text.begin(), text.end(), [](char c) {

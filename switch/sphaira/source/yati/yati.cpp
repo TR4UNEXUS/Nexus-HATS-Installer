@@ -338,7 +338,7 @@ struct Yati {
     Yati(ui::ProgressBox*, source::Base*);
     ~Yati();
 
-    Result Setup(const ConfigOverride& override, bool self_update = false);
+    Result Setup(const ConfigOverride& override, const char** update_stage = nullptr);
     Result InstallNca(std::span<TikCollection> tickets, NcaCollection& nca);
     Result InstallNcaInternal(std::span<TikCollection> tickets, NcaCollection& nca);
     Result InstallCnmtNca(std::span<TikCollection> tickets, CnmtCollection& cnmt, const container::Collections& collections);
@@ -884,7 +884,25 @@ Yati::~Yati() {
     // ui::menu::game::SignalChange();
 }
 
-Result Yati::Setup(const ConfigOverride& override, bool self_update) {
+Result GetSelfUpdateRecord(ncm::ContentStorageRecord& record) {
+    // Ask the already open application manager for up to two. A second record
+    // makes the destination ambiguous, even when more than two are available.
+    ncm::ContentStorageRecord rows[2]{};
+    s32 count{};
+    R_TRY(ns::ListApplicationRecordContentMeta(0, self_update::TitleId, rows, 2, &count));
+    R_UNLESS(count == 1 && rows[0].key.id == self_update::TitleId &&
+        rows[0].key.type == NcmContentMetaType_Application &&
+        (rows[0].storage_id == NcmStorageId_SdCard || rows[0].storage_id == NcmStorageId_BuiltInUser), self_update::InvalidPackage);
+    record = rows[0];
+    return 0;
+}
+
+template<class Open>
+Result OpenUpdateService(Open open) {
+    return self_update::OpenService(open, [] { svcSleepThread(200'000'000); });
+}
+
+Result Yati::Setup(const ConfigOverride& override, const char** update_stage) {
     config.sd_card_install = override.sd_card_install.value_or(App::GetApp()->m_install_sd.Get());
     config.allow_downgrade = App::GetApp()->m_allow_downgrade.Get();
     config.skip_if_already_installed = App::GetApp()->m_skip_if_already_installed.Get();
@@ -905,22 +923,27 @@ Result Yati::Setup(const ConfigOverride& override, bool self_update) {
     storage_id = config.sd_card_install ? NcmStorageId_SdCard : NcmStorageId_BuiltInUser;
 
     R_TRY(source->GetOpenResult());
-    R_TRY(splCryptoInitialize());
-    spl_ready = true;
-    R_TRY(ns::Initialize());
+    if (update_stage) {
+        *update_stage = "opening the system package reader";
+        // parse_keys owns its SPL session. The self-update only needs the
+        // derived header key, so release the session before opening NS and NCM.
+        R_TRY(OpenUpdateService([&] { return parse_keys(keys, false); }));
+        *update_stage = "opening the HOME application manager";
+        R_TRY(OpenUpdateService(ns::Initialize));
+    } else {
+        R_TRY(splCryptoInitialize());
+        spl_ready = true;
+        R_TRY(ns::Initialize());
+    }
     ns_ready = true;
-    if (!self_update) {
+    if (!update_stage) {
         R_TRY(es::Initialize());
         es_ready = true;
     }
 
-    if (self_update) {
-        std::vector<ncm::ContentStorageRecord> records;
-        R_TRY(ns::GetApplicationRecords(self_update::TitleId, records));
-        R_UNLESS(records.size() == 1 && records[0].key.id == self_update::TitleId &&
-            records[0].key.type == NcmContentMetaType_Application &&
-            (records[0].storage_id == NcmStorageId_SdCard || records[0].storage_id == NcmStorageId_BuiltInUser), self_update::InvalidPackage);
-        self_record = records.front();
+    if (update_stage) {
+        *update_stage = "finding the installed app";
+        R_TRY(GetSelfUpdateRecord(self_record));
         // Self-update has its own policy. User game-install settings must never
         // silently skip the app, modify its contents, or move it to another disk.
         config = {};
@@ -931,16 +954,17 @@ Result Yati::Setup(const ConfigOverride& override, bool self_update) {
     }
 
     for (size_t i = 0; i < std::size(NCM_STORAGE_IDS); i++) {
-        if (self_update && NCM_STORAGE_IDS[i] != storage_id) continue;
+        if (update_stage && NCM_STORAGE_IDS[i] != storage_id) continue;
+        if (update_stage) *update_stage = "opening the installed app's database";
         R_TRY(ncmOpenContentMetaDatabase(std::addressof(ncm_db[i]), NCM_STORAGE_IDS[i]));
+        if (update_stage) *update_stage = "opening the installed app's storage";
         R_TRY(ncmOpenContentStorage(std::addressof(ncm_cs[i]), NCM_STORAGE_IDS[i]));
     }
 
     cs = ncm_cs[config.sd_card_install];
     db = ncm_db[config.sd_card_install];
 
-    // Self-update only needs the header key derived by SPL, never prod.keys.
-    R_TRY(parse_keys(keys, !self_update));
+    if (!update_stage) R_TRY(parse_keys(keys, true));
     R_SUCCEED();
 }
 
@@ -1440,7 +1464,8 @@ struct SelfUpdateCommit {
         record.key = cnmt.key;
         record.storage_id = installer.storage_id;
         R_TRY(ns::PushApplicationRecord(self_update::TitleId, &record, 1));
-        return ns::SetLowestLaunchVersion(self_update::TitleId, std::span(&record, 1));
+        if (cnmt.key.version == installer.self_record.key.version) return 0;
+        return avmPushLaunchVersion(self_update::TitleId, cnmt.key.version);
     }
     void Rollback() {
         // No old content was deleted. Restore the old metadata and launch record.
@@ -1448,7 +1473,8 @@ struct SelfUpdateCommit {
         if (R_SUCCEEDED(rc)) rc = ncmContentMetaDatabaseCommit(&installer.db);
         log_write("self-update: restoring old metadata: 0x%X\n", rc);
         rc = ns::PushApplicationRecord(self_update::TitleId, &installer.self_record, 1);
-        if (R_SUCCEEDED(rc)) rc = ns::SetLowestLaunchVersion(self_update::TitleId, std::span(&installer.self_record, 1));
+        if (R_SUCCEEDED(rc) && cnmt.key.version != installer.self_record.key.version)
+            rc = avmPushLaunchVersion(self_update::TitleId, installer.self_record.key.version);
         log_write("self-update: restoring old launch record: 0x%X\n", rc);
     }
 };
@@ -1601,7 +1627,8 @@ Result InstallInternalStream(ui::ProgressBox* pbox, source::Base* source, contai
 
 } // namespace
 
-Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& path) {
+Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& path, const char*& stage) {
+    stage = "checking the downloaded NSP";
     R_UNLESS(envIsNso() && hosversionAtLeast(5, 0, 0), self_update::InvalidPackage);
     u64 running_id{};
     R_TRY(svcGetInfo(&running_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0));
@@ -1611,8 +1638,12 @@ Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& pa
     std::vector<self_update::PackageEntry> parsed;
     R_UNLESS(self_update::ParsePackage(data, parsed), self_update::InvalidPackage);
     auto source = std::make_unique<source::File>(fs, path);
+    stage = "opening the content manager";
+    R_TRY(OpenUpdateService(ncmInitialize));
+    ON_SCOPE_EXIT(ncmExit());
     auto installer = std::make_unique<Yati>(pbox, source.get());
-    R_TRY(installer->Setup({}, true));
+    R_TRY(installer->Setup({}, &stage));
+    stage = "checking the package contents";
     container::Collections collections;
     unsigned kinds{};
     for (const auto& entry : parsed) {
@@ -1638,12 +1669,14 @@ Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& pa
         for (const auto& item : cnmt.ncas) ncmContentStorageDeletePlaceHolder(&installer->cs, &item.placeholder_id);
     });
     std::vector<TikCollection> tickets;
+    stage = "staging the update metadata";
     R_TRY(installer->InstallCnmtNca(tickets, cnmt, collections));
     R_UNLESS(cnmt.key.id == self_update::TitleId && cnmt.key.type == NcmContentMetaType_Application &&
         cnmt.ncas.size() == 2 && cnmt.infos.size() == 2 && cnmt.extended_header.size() == sizeof(NcmApplicationMetaExtendedHeader), self_update::InvalidPackage);
     unsigned content_kinds{};
     char new_version[16]{};
     for (auto& item : cnmt.ncas) {
+        stage = "staging the update files";
         R_UNLESS(item.type == NcmContentType_Program || item.type == NcmContentType_Control, self_update::InvalidPackage);
         R_UNLESS(!(content_kinds & (1U << item.type)), self_update::InvalidPackage);
         content_kinds |= 1U << item.type;
@@ -1659,6 +1692,7 @@ Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& pa
         ncmContentInfoSizeToU64(&info->info, &expected_size);
         R_UNLESS(expected_size == static_cast<u64>(item.size) && !std::memcmp(info->hash, item.hash, sizeof(item.hash)), self_update::InvalidPackage);
         if (item.type == NcmContentType_Control) {
+            stage = "reading the new app version";
             fs::FsPath control_path;
             R_TRY(ncmContentStorageFlushPlaceHolder(&installer->cs));
             R_TRY(ncmContentStorageGetPlaceHolderPath(&installer->cs, control_path, sizeof(control_path), &item.placeholder_id));
@@ -1667,6 +1701,15 @@ Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& pa
     }
     R_UNLESS(new_version[0] && std::memchr(new_version, 0, sizeof(new_version)), self_update::InvalidPackage);
     R_TRY(pbox->ShouldExitResult());
+    // HOME version is the numeric content version, independent of the displayed
+    // app version. Acquire AVM before committing only when it actually changes.
+    const bool version_changed = cnmt.key.version != installer->self_record.key.version;
+    if (version_changed) {
+        stage = "opening the HOME version service";
+        R_TRY(OpenUpdateService(avmInitialize));
+    }
+    ON_SCOPE_EXIT(if (version_changed) avmExit());
+    stage = "saving the current install record";
 
     // Snapshot old metadata before publishing. It and its content stay available
     // across failures and until the updated application actually boots.
@@ -1690,6 +1733,7 @@ Result InstallSelfUpdate(ui::ProgressBox* pbox, fs::Fs* fs, const fs::FsPath& pa
     R_TRY(hats::ReplaceBundledFile(*fs, self_update::CleanupPath,
         std::span(reinterpret_cast<const u8*>(&journal), sizeof(journal))));
     pbox->NewTransfer("Installing Nexus HATS Installer");
+    stage = "registering the update on HOME";
     R_TRY(self_update::Publish(commit));
     ns::InvalidateApplicationControlCache(self_update::TitleId);
     return 0;
@@ -1714,12 +1758,15 @@ Result CleanupSelfUpdate() {
         journal.old_key.id == self_update::TitleId && journal.old_key.type == NcmContentMetaType_Application &&
         std::memchr(journal.version, 0, sizeof(journal.version)) && !std::memcmp(hash, journal.hash, sizeof(hash)), self_update::InvalidPackage);
     if (std::strcmp(journal.version, HATS_TOOLS_VERSION)) return 0;
-    R_TRY(ns::Initialize());
+    keys::Keys keys{};
+    R_TRY(OpenUpdateService([&] { return keys::parse_keys(keys, false); }));
+    R_TRY(OpenUpdateService(ns::Initialize));
     ON_SCOPE_EXIT(ns::Exit());
-    std::vector<ncm::ContentStorageRecord> records;
-    R_TRY(ns::GetApplicationRecords(self_update::TitleId, records));
-    R_UNLESS(records.size() == 1 && records[0].key.id == self_update::TitleId && records[0].storage_id == journal.storage &&
-        (journal.storage == NcmStorageId_SdCard || journal.storage == NcmStorageId_BuiltInUser), self_update::InvalidPackage);
+    ncm::ContentStorageRecord record{};
+    R_TRY(GetSelfUpdateRecord(record));
+    R_UNLESS(record.storage_id == journal.storage, self_update::InvalidPackage);
+    R_TRY(OpenUpdateService(ncmInitialize));
+    ON_SCOPE_EXIT(ncmExit());
     NcmContentStorage cs;
     NcmContentMetaDatabase db;
     R_TRY(ncmOpenContentStorage(&cs, static_cast<NcmStorageId>(journal.storage)));
@@ -1727,9 +1774,7 @@ Result CleanupSelfUpdate() {
     R_TRY(ncmOpenContentMetaDatabase(&db, static_cast<NcmStorageId>(journal.storage)));
     ON_SCOPE_EXIT(ncmContentMetaDatabaseClose(&db));
     std::vector<NcmContentInfo> current;
-    R_TRY(ncm::GetContentInfos(&db, &records[0].key, current));
-    keys::Keys keys{};
-    R_TRY(keys::parse_keys(keys, false));
+    R_TRY(ncm::GetContentInfos(&db, &record.key, current));
     for (u32 i = 0; i < journal.count; ++i) {
         const auto& id = journal.old_ids[i];
         if (std::any_of(current.begin(), current.end(), [&](const auto& info) { return !std::memcmp(&id, &info.content_id, sizeof(id)); })) continue;
@@ -1742,7 +1787,7 @@ Result CleanupSelfUpdate() {
         R_UNLESS(header.IsValid() && header.program_id == self_update::TitleId, self_update::InvalidPackage);
         R_TRY(ncmContentStorageDelete(&cs, &id));
     }
-    if (std::memcmp(&journal.old_key, &records[0].key, sizeof(journal.old_key))) {
+    if (std::memcmp(&journal.old_key, &record.key, sizeof(journal.old_key))) {
         bool present{};
         R_TRY(ncmContentMetaDatabaseHas(&db, &present, &journal.old_key));
         if (present) R_TRY(ncmContentMetaDatabaseRemove(&db, &journal.old_key));

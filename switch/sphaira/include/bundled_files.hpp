@@ -43,6 +43,7 @@ inline bool KeepAppFile(std::string_view path, std::string_view running_nro) {
         BundledFilesReceipt, "/switch/nexus-hats-installer/nexus-hats-installer.nro",
         "/config/nexus-hats-installer/config.ini", "/config/nexus-hats-installer/playlog.ini", "/config/nexus-hats-installer/log.txt",
         "/switch/nexus-hats-installer/cache/etag_v2.json",
+        "/switch/nexus-hats-installer/cache/nexus-hats-installer-update.nsp",
         "/config/nexus-hats-installer/installed-app-release.txt", "/config/nexus-hats-installer/managed-sysmodules.txt",
         "/config/nexus-hats-installer/installed-nsp-release.txt", "/config/nexus-hats-installer/nsp-update-cleanup.bin",
         "/config/nexus-hats-installer/hekate_ipl.ini.bak", "/config/nexus-hats-installer/cheat-metadata.json",

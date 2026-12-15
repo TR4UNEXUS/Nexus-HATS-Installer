@@ -3,6 +3,8 @@
  */
 
 #include "fs.h"
+#include "retired_files.h"
+#include <sec/se.h>
 #include "../../shared/install_protection.h"
 #include <libs/fatfs/ff.h>
 #include <mem/heap.h>
@@ -44,6 +46,8 @@ int load_contents_policy(const char *path) {
     free(data);
     return res;
 }
+
+int using_nexus_pack(void) { return contents_policy && contents_policy->nexus_pack; }
 
 // Initialize log file
 void log_init(const char *path) {
@@ -135,11 +139,11 @@ int file_copy(const char *src, const char *dst) {
     if (mm_path_is_root(dst, "config/nexus-hats-installer/managed-sysmodules.txt")) return FR_OK;
 
     // Never overwrite game/mod files or unrecognised Switch files.
-    if (mm_is_nexus_library_path(dst) || mm_is_excluded_path(contents_policy, dst)) {
+    if (mm_is_console_data(dst) || mm_is_excluded_path(contents_policy, dst)) {
         log_write("EXCLUDE: %s\n", dst);
         return FR_OK;
     }
-    if (mm_is_protected_install_path(contents_policy, dst, false)) {
+    if (mm_protect_existing_on_copy(contents_policy, dst, false)) {
         res = f_stat(dst, &fno);
         if (res == FR_OK) {
             log_write("PRESERVE: %s\n", dst);
@@ -208,7 +212,8 @@ int file_copy(const char *src, const char *dst) {
 
     free(buf);
     f_close(&fin);
-    f_close(&fout);
+    int close_result = f_close(&fout);
+    if (res == FR_OK) res = close_result;
 
     if (res == FR_OK) {
         f_chmod(dst, fno.fattrib, 0x3A);
@@ -322,12 +327,12 @@ int folder_copy(const char *src, const char *dst) {
     if (!dst_path) {
         return FR_NOT_ENOUGH_CORE;
     }
-    if (mm_is_nexus_library_path(dst_path) || mm_is_excluded_path(contents_policy, dst_path)) {
+    if (mm_is_console_data(dst_path) || mm_is_excluded_path(contents_policy, dst_path)) {
         log_write("EXCLUDE: %s\n", dst_path);
         free(dst_path);
         return FR_OK;
     }
-    if (mm_is_protected_install_path(contents_policy, dst_path, true)) {
+    if (mm_protect_existing_on_copy(contents_policy, dst_path, true)) {
         FILINFO existing;
         const int exists = f_stat(dst_path, &existing);
         if (exists == FR_OK) {
@@ -410,4 +415,88 @@ int folder_copy(const char *src, const char *dst) {
 
     free(dst_path);
     return res;
+}
+
+// These are fixed file names compiled into the payload. Neither manifest nor
+// SD card text may nominate paths for cleanup. FAT renames retain the originals.
+#define NX_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+static int matches_release(unsigned index, const char *name, bool *matched) {
+    FIL file;
+    int rc = f_open(&file, name, FA_READ);
+    if (rc != FR_OK) return rc;
+    u64 size = f_size(&file);
+    bool possible = false;
+    for (unsigned i=0; i<NX_COUNT(nx_hashes); ++i)
+        if (nx_hashes[i].index == index && nx_hashes[i].size == size) possible = true;
+    if (!possible) return f_close(&file);
+    // Only known zero-length flags are eligible without a digest.
+    if (!size) { *matched = true; return f_close(&file); }
+    u8 *buf = malloc((size_t)size);
+    if (!buf) { f_close(&file); return FR_NOT_ENOUGH_CORE; }
+    UINT read = 0;
+    rc = f_read(&file, buf, (UINT)size, &read);
+    int close_rc = f_close(&file);
+    if (rc == FR_OK) rc = close_rc;
+    u32 sha[8];
+    if (rc == FR_OK && (read != size || !se_calc_sha256_oneshot(sha,buf,read))) rc = FR_DISK_ERR;
+    free(buf);
+    if (rc == FR_OK) for (unsigned i=0; i<NX_COUNT(nx_hashes); ++i)
+        if (nx_hashes[i].index == index && nx_hashes[i].size == size &&
+            !memcmp(sha, nx_hashes[i].sha, sizeof(sha))) *matched = true;
+    return rc;
+}
+
+static int backup_parent(char *path) {
+    for (char *c=path+4; *c; ++c) if (*c=='/') {
+        *c=0;
+        int rc=f_mkdir(path);
+        *c='/';
+        if (rc != FR_OK && rc != FR_EXIST) return rc;
+    }
+    return FR_OK;
+}
+
+int retire_nexus_files(const char *staging, unsigned *moved) {
+    *moved=0;
+    if (!using_nexus_pack()) return FR_OK;
+    bool match[NX_COUNT(nx_paths)] = {false};
+    int rc;
+    char path[256], backup[256], root[64];
+    FILINFO info;
+    if (!staging || !*staging || strlen(staging)>100) return FR_INVALID_PARAMETER;
+    for (unsigned i=0; i<NX_COUNT(nx_paths); ++i) {
+        const char *name=nx_paths[i].name;
+        if (mm_is_excluded_path(contents_policy,name) || mm_is_console_data(name)) continue;
+        s_printf(path,staging[strlen(staging)-1]=='/' ? "%s%s" : "%s/%s",staging,name);
+        rc=f_stat(path,&info);
+        if (rc==FR_OK) continue;
+        if (rc!=FR_NO_FILE && rc!=FR_NO_PATH) return rc;
+        s_printf(path,"sd:/%s",name);
+        rc=f_stat(path,&info);
+        if (rc==FR_NO_FILE || rc==FR_NO_PATH) continue;
+        if (rc!=FR_OK) return rc;
+        if (info.fattrib & AM_DIR) continue;
+        rc=matches_release(i,path,&match[i]);
+        if (rc!=FR_OK) return rc;
+    }
+    for (unsigned i=0; i<NX_COUNT(nx_paths); ++i) {
+        if (!match[i] || !match[nx_paths[i].anchor]) continue;
+        if (!*moved) {
+            rc=f_mkdir("sd:/sdbackup");
+            if (rc!=FR_OK && rc!=FR_EXIST) return rc;
+            for (unsigned j=1; j<=9999; ++j) {
+                s_printf(root,"sd:/sdbackup/nexus-retired-%d",j);
+                rc=f_mkdir(root);
+                if (rc!=FR_EXIST) break;
+            }
+            if (rc!=FR_OK) return rc;
+        }
+        s_printf(path,"sd:/%s",nx_paths[i].name);
+        s_printf(backup,"%s/%s",root,nx_paths[i].name);
+        rc=backup_parent(backup);
+        if (rc==FR_OK) rc=f_rename(path,backup);
+        if (rc!=FR_OK) return rc;
+        ++*moved;
+    }
+    return FR_OK;
 }

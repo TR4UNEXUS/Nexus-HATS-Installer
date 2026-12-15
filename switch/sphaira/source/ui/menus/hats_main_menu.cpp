@@ -368,50 +368,60 @@ void MainMenu::PromptAppUpdate(const ReleaseEntry& release) {
 }
 
 void MainMenu::StartNspUpdate(const ReleaseEntry& release) {
+    auto stage = std::make_shared<const char*>("checking the update details");
     App::Push<ui::ProgressBox>(0, "Updating Nexus HATS Installer", release.asset_name,
-        [release](auto pbox) -> Result {
+        [release, stage](auto pbox) -> Result {
             R_UNLESS(self_update::IsTrustedAsset(release.download_url) && self_update::IsDigest(release.asset_digest) &&
                 release.size && release.size <= self_update::MaxPackageSize, self_update::InvalidPackage);
             fs::FsNativeSd sd;
             R_TRY(sd.GetFsOpenResult());
             const fs::FsPath path{"/switch/nexus-hats-installer/cache/nexus-hats-installer-update.nsp"};
             R_TRY(sd.CreateDirectoryRecursivelyWithPath(path));
-            if (sd.FileExists(path)) R_TRY(sd.DeleteFile(path));
-            ON_SCOPE_EXIT(sd.DeleteFile(path));
-            pbox->NewTransfer("Downloading update from GitHub");
-            const auto result = curl::Api().ToFile(
-                curl::Url{release.download_url}, curl::Path{path}, curl::Flags{curl::Flag_VerifyTls},
-                curl::Header{{"Cache-Control", "no-cache, no-store"}},
-                curl::OnProgress{[pbox, limit = release.size](s64, s64 received, s64, s64) {
-                    pbox->UpdateTransfer(received, limit);
-                    return received >= 0 && static_cast<u64>(received) <= limit && !pbox->ShouldExit();
-                }});
-            R_UNLESS(result.success, Result_MainFailedToDownloadUpdate);
-            pbox->NewTransfer("Verifying update");
-            fs::File file;
-            R_TRY(sd.OpenFile(path, FsOpenMode_Read, &file));
-            s64 size{};
-            R_TRY(file.GetSize(&size));
-            R_UNLESS(size > 0 && static_cast<u64>(size) == release.size, self_update::InvalidPackage);
-            Sha256Context hash;
-            sha256ContextCreate(&hash);
-            std::vector<u8> buffer(64 * 1024);
-            for (s64 offset = 0; offset < size;) {
-                const auto amount = std::min<s64>(buffer.size(), size - offset);
-                u64 actual{};
-                R_TRY(file.Read(offset, buffer.data(), amount, FsReadOption_None, &actual));
-                R_UNLESS(actual == static_cast<u64>(amount), self_update::InvalidPackage);
-                sha256ContextUpdate(&hash, buffer.data(), actual);
-                offset += actual;
-            }
-            file.Close();
-            u8 digest[SHA256_HASH_SIZE];
-            sha256ContextGetHash(&hash, digest);
-            constexpr char hex[] = "0123456789abcdef";
-            std::string expected = "sha256:";
-            for (auto byte : digest) { expected += hex[byte >> 4]; expected += hex[byte & 15]; }
-            R_UNLESS(expected == release.asset_digest, self_update::InvalidPackage);
-            R_TRY(yati::InstallSelfUpdate(pbox, &sd, path));
+            auto download = [&]() -> Result {
+                *stage = "downloading the update";
+                pbox->NewTransfer("Downloading update from GitHub");
+                const auto result = curl::Api().ToFile(
+                    curl::Url{release.download_url}, curl::Path{path}, curl::Flags{curl::Flag_VerifyTls},
+                    curl::Header{{"Cache-Control", "no-cache, no-store"}},
+                    curl::OnProgress{[pbox, limit = release.size](s64, s64 received, s64, s64) {
+                        pbox->UpdateTransfer(received, limit);
+                        return received >= 0 && static_cast<u64>(received) <= limit && !pbox->ShouldExit();
+                    }});
+                R_UNLESS(result.success, Result_MainFailedToDownloadUpdate);
+                return 0;
+            };
+            auto verify = [&]() -> Result {
+                *stage = "verifying the saved download";
+                pbox->NewTransfer("Verifying update");
+                fs::File file;
+                R_TRY(sd.OpenFile(path, FsOpenMode_Read, &file));
+                s64 size{};
+                R_TRY(file.GetSize(&size));
+                R_UNLESS(size > 0 && static_cast<u64>(size) == release.size, self_update::InvalidPackage);
+                Sha256Context hash;
+                sha256ContextCreate(&hash);
+                std::vector<u8> buffer(64 * 1024);
+                for (s64 offset = 0; offset < size;) {
+                    R_TRY(pbox->ShouldExitResult());
+                    const auto amount = std::min<s64>(buffer.size(), size - offset);
+                    u64 actual{};
+                    R_TRY(file.Read(offset, buffer.data(), amount, FsReadOption_None, &actual));
+                    R_UNLESS(actual == static_cast<u64>(amount), self_update::InvalidPackage);
+                    sha256ContextUpdate(&hash, buffer.data(), actual);
+                    offset += actual;
+                }
+                file.Close();
+                u8 digest[SHA256_HASH_SIZE];
+                sha256ContextGetHash(&hash, digest);
+                constexpr char hex[] = "0123456789abcdef";
+                std::string expected = "sha256:";
+                for (auto byte : digest) { expected += hex[byte >> 4]; expected += hex[byte & 15]; }
+                R_UNLESS(expected == release.asset_digest, self_update::InvalidPackage);
+                return 0;
+            };
+            R_TRY(self_update::PrepareDownload(sd.FileExists(path), verify, download, [&] { return sd.DeleteFile(path); }));
+            R_TRY(yati::InstallSelfUpdate(pbox, &sd, path, *stage));
+            sd.DeleteFile(path);
             const auto receipt = AppUpdateReceipt(release);
             const auto receipt_result = sphaira::hats::ReplaceBundledFile(sd, self_update::ReceiptPath,
                 std::span(reinterpret_cast<const u8*>(receipt.data()), receipt.size()));
@@ -419,9 +429,15 @@ void MainMenu::StartNspUpdate(const ReleaseEntry& release) {
             log_write("self-update: installed; receipt result: 0x%X\n", receipt_result);
             return 0;
         },
-        [](Result rc) {
+        [stage](Result rc) {
             if (R_FAILED(rc)) {
-                App::PushErrorBox(rc, "Could not complete the NSP update. Check the connection and free space, then press X to retry.");
+                log_write("self-update: failed while %s: 0x%X\n", *stage, rc);
+                std::string message = std::string("Update stopped while ") + *stage + ". ";
+                if (rc == self_update::OutOfSessions)
+                    message += "A Switch service is busy. Close and reopen the installer, then press X to retry.";
+                else
+                    message += "Press X on the main menu to retry.";
+                App::PushErrorBox(rc, message);
                 return;
             }
             App::ExitRestart();

@@ -19,6 +19,26 @@ struct Backend {
 };
 
 int main(int argc, char** argv) {
+    for (unsigned busy : {0U, 2U, 20U}) {
+        unsigned opens{}, waits{};
+        auto result = OpenService([&] { return opens++ < busy ? OutOfSessions : 0U; }, [&] { ++waits; });
+        assert(waits == std::min(busy, 5U) && opens == waits + 1 && result == (busy > 5 ? OutOfSessions : 0U));
+    }
+    assert(OpenService([] { return 9U; }, [] { assert(false); }) == 9);
+    for (bool cached : {false, true}) {
+        unsigned downloads{}, verifies{}, discards{};
+        auto result = PrepareDownload(cached, [&] { ++verifies; return 0U; },
+            [&] { ++downloads; return 0U; }, [&] { ++discards; return 0U; });
+        assert(!result && verifies == 1 && downloads == !cached && !discards);
+    }
+    unsigned verifies{}, discards{};
+    assert(!PrepareDownload(true, [&] { return verifies++ ? 0U : InvalidPackage; }, [] { return 0U; },
+        [&] { ++discards; return 0U; }));
+    assert(verifies == 2 && discards == 1);
+    assert(PrepareDownload(true, [] { return OutOfSessions; }, [] { assert(false); return 0U; },
+        [] { assert(false); return 0U; }) == OutOfSessions);
+    assert(PrepareDownload(false, [] { return InvalidPackage; }, [] { return 0U; },
+        [&] { ++discards; return 0U; }) == InvalidPackage && discards == 2);
     for (int fail = 0; fail <= 3; ++fail) {
         Backend backend{fail};
         const auto rc = Publish(backend);

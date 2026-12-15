@@ -100,6 +100,7 @@ int main() {
     // Cleanup removes only obsolete app files, after successful repair.
     const auto running = NormalizeAppPath("sdmc:/switch/nexus-hats-installer/renamed/Installer.nro");
     for (const auto kept : {running.c_str(), "/switch/nexus-hats-installer/nexus-hats-installer.nro",
+        "/switch/nexus-hats-installer/cache/nexus-hats-installer-update.nsp",
         "/switch/nexus-hats-installer/cache/hats/pack.zip", "/config/nexus-hats-installer/hats-staging/pack/file.bin",
         "/config/nexus-hats-installer/cheats-db/cheats.txt", "/config/nexus-hats-installer/installed-app-release.txt",
         "/config/nexus-hats-installer/hekate_ipl.ini.bak", "/payload.bak", "/bootloader/update.bak",

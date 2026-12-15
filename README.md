@@ -8,6 +8,15 @@ Download and install the latest Nexus HATS packs directly on your Switch.
 
 *Layout preview using the included artwork. Storage and firmware numbers shown are examples.*
 
+## Switch Installer 1.0.7
+
+- All five NX5 editions now update their bundled services, including RoomCircuit and the network reader. CardsNX updates with its matching pack.
+- The installer checks for missing boot files before it changes the card. It backs up recognised old pack files that are no longer needed.
+- USB game links, excluded games and ports, emuMMC and saved fan settings stay in place.
+- Themed packs keep their intended Launch entries and icons. The installer also includes fixes for updating the HOME menu app.
+
+Choose the NSP for the HOME app or extract the ZIP for the homebrew version. Back up your microSD before updating.
+
 ## What it does
 
 - **Fetch HATS Pack** — choose from the packs in the latest Nexus USB HATS release, download one and review the install options.
@@ -21,7 +30,7 @@ Pack names and versions are not fixed in the app. New ZIP variants added to the
 release GitHub marks as Latest appear when you reopen the pack list or press X
 to refresh. Drafts, prereleases and known non-pack attachments are excluded.
 
-## What's new in 1.0.3
+## Changes in 1.0.3
 
 - The Nexus-themed HOC pack now applies the EMU and SYS CFW Launch icons after
   installation, instead of restoring the old red gear settings.
@@ -71,7 +80,7 @@ HATS packs come from [TR4UNEXUS/Nexus-USB-HATS](https://github.com/TR4UNEXUS/Nex
 Updates to the installer itself come from **this repository**. Both editions
 check for an update on launch; X checks manually. Only a newer version prompts
 for installation. Installer assets use names such as
-`Nexus-HATS-Installer-1.0.3.nsp` or `Nexus-HATS-Installer-1.0.3.zip`.
+`Nexus-HATS-Installer-1.0.7.nsp` or `Nexus-HATS-Installer-1.0.7.zip`.
 
 ## Building and contributing
 

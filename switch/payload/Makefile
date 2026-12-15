@@ -40,8 +40,8 @@ CUSTOMDEFINES += -DGFX_INC=$(GFX_INC) -DFFCFG_INC=$(FFCFG_INC)
 CUSTOMDEFINES += -DVERSION='"$(VERSION)"'
 
 ARCH := -march=armv4t -mtune=arm7tdmi -mthumb -mthumb-interwork
-CFLAGS = $(ARCH) -Os -nostdlib -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-inline -std=gnu11 -Wall -Wno-missing-braces $(CUSTOMDEFINES)
-LDFLAGS = $(ARCH) -nostartfiles -lgcc -Wl,--nmagic,--gc-sections -Xlinker --defsym=IPL_LOAD_ADDR=$(IPL_LOAD_ADDR)
+CFLAGS = $(ARCH) -Os -flto -nostdlib -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-inline -std=gnu11 -Wall -Wno-missing-braces $(CUSTOMDEFINES)
+LDFLAGS = $(ARCH) -Os -flto -nostartfiles -lgcc -Wl,--nmagic,--gc-sections -Xlinker --defsym=IPL_LOAD_ADDR=$(IPL_LOAD_ADDR)
 
 ################################################################################
 
@@ -51,6 +51,7 @@ all: $(OUTPUTDIR)/$(TARGET).bin
 	$(eval BIN_SIZE = $(shell wc -c < $(OUTPUTDIR)/$(TARGET).bin))
 	@echo "Payload size is $(BIN_SIZE) bytes"
 	@echo "Max size is 126296 bytes."
+	@test "$(BIN_SIZE)" -le 126296 || { echo "Payload is too large for Hekate"; exit 1; }
 
 # The protection policy and version are compiled into the payload. Track headers
 # explicitly so incremental app builds cannot silently bundle an older payload.
@@ -68,6 +69,8 @@ $(OUTPUTDIR)/$(TARGET).bin: $(BUILDDIR)/$(TARGET)/$(TARGET).elf
 
 $(BUILDDIR)/$(TARGET)/$(TARGET).elf: $(OBJS)
 	$(CC) $(LDFLAGS) -T $(SOURCEDIR)/link.ld $^ -o $@
+
+$(BUILDDIR)/$(TARGET)/fs.o $(BUILDDIR)/$(TARGET)/main.o: ../shared/install_protection.h ../shared/managed_switch_apps.h
 
 $(BUILDDIR)/$(TARGET)/%.o: $(SOURCEDIR)/%.c
 	@mkdir -p "$(@D)"
